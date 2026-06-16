@@ -65,7 +65,6 @@ import argparse
 import re
 import subprocess
 import sys
-import wave
 from pathlib import Path
 
 # ----------------------------------------------------------------------------
@@ -229,9 +228,9 @@ def main():
 
     # --- 1) baixa a voz (so se ainda nao existir) ---
     if modelo.exists():
-        print(f"[1/4] Voz ja disponivel: {modelo.name}")
+        print(f"[1/3] Voz ja disponivel: {modelo.name}")
     else:
-        print(f"[1/4] Baixando a voz '{args.voz}' (so na primeira vez)...")
+        print(f"[1/3] Baixando a voz '{args.voz}' (so na primeira vez)...")
         r = subprocess.run([sys.executable, "-m", "piper.download_voices",
                             args.voz, "--download-dir", str(vozes_dir)])
         if r.returncode != 0 or not modelo.exists():
@@ -240,56 +239,83 @@ def main():
     # --- 2) normaliza o texto (corrige pronuncia) ---
     texto = txt_path.read_text(encoding="utf-8")
     if args.sem_normalizar:
-        print("[2/4] Normalizacao desativada (--sem-normalizar).")
+        print("[2/3] Normalizacao desativada (--sem-normalizar).")
         entrada = txt_path
     else:
-        print("[2/4] Normalizando o texto (abreviacoes, numeros, siglas...)...")
+        print("[2/3] Normalizando o texto (abreviacoes, numeros, siglas...)...")
         texto = normalizar_texto(texto)
         entrada = saida.with_name(saida.stem + "_normalizado.txt")
         entrada.write_text(texto, encoding="utf-8")
         print(f"       Texto que sera lido salvo em: {entrada.name}")
 
-    # --- 3) sintetiza o texto -> WAV temporario ---
-    wav_tmp = saida.with_suffix(".wav")
-    print("[3/4] Gerando a fala (textos longos levam alguns minutos)...")
-    cmd = [sys.executable, "-m", "piper",
-           "-m", str(modelo),
-           "-i", str(entrada),
-           "-f", str(wav_tmp),
-           "--length-scale", str(args.velocidade),
-           "--noise-scale", str(args.noise_scale),
-           "--noise-w-scale", str(args.noise_w),
-           "--sentence-silence", str(args.pausa)]
-    r = subprocess.run(cmd)
-    if r.returncode != 0 or not wav_tmp.exists():
-        sys.exit("ERRO na sintese de voz (Piper).")
+    # --- 3) sintetiza a fala (frase a frase, com barra) e gera o MP3 ---
+    from piper import PiperVoice
+    from piper.config import SynthesisConfig
 
-    # --- 4) WAV -> MP3 (lameenc, Python puro, sem ffmpeg) ---
-    print("[4/4] Convertendo para MP3...")
+    frases = dividir_frases(texto)
+    if not frases:
+        sys.exit("ERRO: nenhum texto para sintetizar.")
 
-    wav_para_mp3(wav_tmp, saida, args.bitrate)
-    wav_tmp.unlink(missing_ok=True)
+    print(f"[3/3] Gerando a fala ({len(frases)} frases) e convertendo para MP3...")
+    voz = PiperVoice.load(str(modelo))
+    cfg = SynthesisConfig(length_scale=args.velocidade,
+                          noise_scale=args.noise_scale,
+                          noise_w_scale=args.noise_w)
+    sintetizar_para_mp3(frases, voz, cfg, args.pausa, saida, args.bitrate)
 
     print(f"\nPronto! Arquivo gerado:\n    {saida.resolve()}")
 
 
-def wav_para_mp3(wav_path: Path, mp3_path: Path, bitrate: int = 128) -> None:
-    """Converte um WAV PCM 16-bit em MP3 usando lameenc (sem dependencia externa)."""
+def dividir_frases(texto: str) -> list:
+    """Quebra o texto em frases (uma unidade de progresso/sintese por frase)."""
+    frases = []
+    for linha in texto.split("\n"):
+        linha = linha.strip()
+        if not linha:
+            continue
+        for parte in re.split(r"(?<=[.!?;:])\s+", linha):
+            parte = parte.strip()
+            if parte:
+                frases.append(parte)
+    return frases
+
+
+def _barra_progresso(atual: int, total: int, largura: int = 32) -> None:
+    frac = atual / total if total else 1.0
+    cheio = int(largura * frac)
+    barra = "█" * cheio + "░" * (largura - cheio)
+    sys.stdout.write(f"\r       [{barra}] {frac * 100:5.1f}%  ({atual}/{total} frases)")
+    sys.stdout.flush()
+
+
+def sintetizar_para_mp3(frases, voz, cfg, pausa_seg, mp3_path, bitrate):
+    """Sintetiza frase a frase, mostra a barra e codifica direto para MP3."""
     import lameenc
-    with wave.open(str(wav_path), "rb") as w:
-        n_channels = w.getnchannels()
-        sample_rate = w.getframerate()
-        pcm = w.readframes(w.getnframes())
 
-    enc = lameenc.Encoder()
-    enc.set_bit_rate(bitrate)
-    enc.set_in_sample_rate(sample_rate)
-    enc.set_channels(n_channels)
-    enc.set_quality(2)  # 0 = melhor / mais lento ... 9 = pior / mais rapido
-    mp3 = enc.encode(pcm) + enc.flush()
+    enc = None
+    silencio = b""
+    mp3 = bytearray()
+    total = len(frases)
 
-    with open(mp3_path, "wb") as f:
-        f.write(mp3)
+    for i, frase in enumerate(frases, 1):
+        chunks = list(voz.synthesize(frase, syn_config=cfg))
+        if chunks and enc is None:
+            sr = chunks[0].sample_rate
+            ch = chunks[0].sample_channels
+            enc = lameenc.Encoder()
+            enc.set_bit_rate(bitrate)
+            enc.set_in_sample_rate(sr)
+            enc.set_channels(ch)
+            enc.set_quality(2)  # 0 = melhor/mais lento ... 9 = pior/mais rapido
+            silencio = b"\x00" * (2 * ch * int(sr * pausa_seg))  # 16-bit
+        if chunks:
+            pcm = b"".join(c.audio_int16_bytes for c in chunks) + silencio
+            mp3 += enc.encode(pcm)
+        _barra_progresso(i, total)
+
+    if enc is not None:
+        mp3 += enc.flush()
+    Path(mp3_path).write_bytes(bytes(mp3))
 
 
 if __name__ == "__main__":
