@@ -1,0 +1,11 @@
+[project]
+name = "text2voice"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "lameenc>=1.8.2",
+    "num2words>=0.5.14",
+    "piper-tts>=1.4.2",
+]
